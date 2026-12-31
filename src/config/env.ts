@@ -1,5 +1,6 @@
 export interface AppConfig {
   port: number;
+  panelOrigin: string;
   internalWebhookSecret: string;
   supabaseUrl: string;
   supabaseSecretKey: string;
@@ -20,6 +21,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const port = Number(env.PORT ?? '3001');
   return {
     port: Number.isFinite(port) && port > 0 ? port : 3001,
+    panelOrigin: env.PANEL_ORIGIN?.trim() || '*',
     internalWebhookSecret: env.INTERNAL_WEBHOOK_SECRET?.trim() ?? '',
     supabaseUrl: env.SUPABASE_URL?.trim() ?? '',
     supabaseSecretKey: env.SUPABASE_SECRET_KEY?.trim() ?? '',

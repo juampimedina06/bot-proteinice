@@ -21,7 +21,9 @@ export interface BotStore {
     externalId: string,
     customerName?: string
   ): Promise<ConversationRecord>;
+  getConversationById(conversationId: string): Promise<ConversationRecord | null>;
   findConversationByPhone(channel: Channel, phone: string): Promise<ConversationRecord | null>;
+  isActiveStaffToken(jwt: string): Promise<boolean>;
   touchUserMessage(conversationId: string, timestamp: string, customerName?: string): Promise<void>;
   setConversationMode(conversationId: string, mode: ConversationMode, reason?: string | null): Promise<void>;
   recordMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string, externalMessageId?: string): Promise<void>;
@@ -210,6 +212,17 @@ export class SupabaseBotStore implements BotStore {
     return mapConversation(created);
   }
 
+  async getConversationById(conversationId: string): Promise<ConversationRecord | null> {
+    const { data, error } = await this.client
+      .from('bot_conversations')
+      .select('id, channel, external_id, phone, customer_name, mode, handoff_reason, last_user_message_at')
+      .eq('id', conversationId)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return mapConversation(data);
+  }
+
   async findConversationByPhone(channel: Channel, phone: string): Promise<ConversationRecord | null> {
     const normalized = normalizeArPhone(phone);
     if (!normalized) return null;
@@ -225,6 +238,20 @@ export class SupabaseBotStore implements BotStore {
 
     if (error || !data) return null;
     return mapConversation(data);
+  }
+
+  async isActiveStaffToken(jwt: string): Promise<boolean> {
+    if (!jwt) return false;
+    const { data: userData, error: userErr } = await this.client.auth.getUser(jwt);
+    if (userErr || !userData?.user?.id) return false;
+
+    const { data: staffRow, error: staffErr } = await this.client
+      .from('staff')
+      .select('active')
+      .eq('user_id', userData.user.id)
+      .maybeSingle();
+
+    return !staffErr && staffRow?.active === true;
   }
 
   async touchUserMessage(conversationId: string, timestamp: string, customerName?: string): Promise<void> {
@@ -390,6 +417,13 @@ export class InMemoryBotStore implements BotStore {
     return record;
   }
 
+  async getConversationById(conversationId: string): Promise<ConversationRecord | null> {
+    for (const conv of this.conversations.values()) {
+      if (conv.id === conversationId) return conv;
+    }
+    return null;
+  }
+
   async findConversationByPhone(channel: Channel, phone: string): Promise<ConversationRecord | null> {
     const normalized = normalizeArPhone(phone);
     for (const conv of this.conversations.values()) {
@@ -398,6 +432,12 @@ export class InMemoryBotStore implements BotStore {
       }
     }
     return null;
+  }
+
+  validStaffTokens = new Set<string>();
+
+  async isActiveStaffToken(jwt: string): Promise<boolean> {
+    return this.validStaffTokens.has(jwt);
   }
 
   async touchUserMessage(conversationId: string, timestamp: string, customerName?: string): Promise<void> {

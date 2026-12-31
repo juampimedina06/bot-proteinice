@@ -33,9 +33,17 @@ async function readRawBody(req: HttpRequest): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function corsHeaders(panelOrigin: string): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': panelOrigin || '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-webhook-secret',
+  };
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
   const json = JSON.stringify(body);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
   res.end(json);
 }
 
@@ -50,16 +58,32 @@ function verifyInternalSecret(req: HttpRequest, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+async function authorizePanel(req: HttpRequest, expectedSecret: string, store: BotStore): Promise<boolean> {
+  if (verifyInternalSecret(req, expectedSecret)) return true;
+  const authHeader = req.headers.authorization;
+  const value = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (!value?.startsWith('Bearer ')) return false;
+  const token = value.slice('Bearer '.length).trim();
+  return store.isActiveStaffToken(token);
+}
+
 export function createBotServer(deps: ServerDeps): Server {
   const log = deps.log ?? ((msg, detail) => console.log(msg, detail ?? ''));
 
   return createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const cors = corsHeaders(deps.config.panelOrigin);
+
+    if (method === 'OPTIONS') {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
 
     try {
       if (method === 'GET' && url.pathname === '/health') {
-        return sendJson(res, 200, { ok: true, service: 'bot-proteinice' });
+        return sendJson(res, 200, { ok: true, service: 'bot-proteinice' }, cors);
       }
 
       // Meta WhatsApp Webhook verification
@@ -154,8 +178,8 @@ export function createBotServer(deps: ServerDeps): Server {
 
       // Panel trigger for custom delivery alerts ("on_the_way" / "outside")
       if (method === 'POST' && url.pathname === '/api/panel/notify') {
-        if (!verifyInternalSecret(req, deps.config.internalWebhookSecret)) {
-          return sendJson(res, 401, { error: 'unauthorized' });
+        if (!(await authorizePanel(req, deps.config.internalWebhookSecret, deps.store))) {
+          return sendJson(res, 401, { error: 'unauthorized' }, cors);
         }
         const rawBody = await readRawBody(req);
         const body = JSON.parse(rawBody.toString('utf8')) as {
@@ -167,7 +191,7 @@ export function createBotServer(deps: ServerDeps): Server {
         };
 
         if (!body.orderNumber || !body.customerPhone || !body.event) {
-          return sendJson(res, 400, { error: 'missing_fields' });
+          return sendJson(res, 400, { error: 'missing_fields' }, cors);
         }
 
         const result = await sendOrderNotification(
@@ -186,33 +210,58 @@ export function createBotServer(deps: ServerDeps): Server {
           }
         );
 
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, result, cors);
+      }
+
+      // Panel human reply sent from the official bot WhatsApp number
+      const replyMatch = url.pathname.match(/^\/api\/panel\/conversations\/([^/]+)\/reply$/);
+      if (method === 'POST' && replyMatch) {
+        if (!(await authorizePanel(req, deps.config.internalWebhookSecret, deps.store))) {
+          return sendJson(res, 401, { error: 'unauthorized' }, cors);
+        }
+        const conversationId = replyMatch[1]!;
+        const rawBody = await readRawBody(req);
+        const body = JSON.parse(rawBody.toString('utf8')) as { text?: string };
+        const text = body.text?.trim() ?? '';
+        if (!text || text.length > 2000) {
+          return sendJson(res, 400, { error: 'invalid_text' }, cors);
+        }
+
+        const conversation = await deps.store.getConversationById(conversationId);
+        if (!conversation) {
+          return sendJson(res, 404, { error: 'conversation_not_found' }, cors);
+        }
+
+        await deps.whatsappSender.sendMessage(conversation.externalId, { text });
+        await deps.store.setConversationMode(conversation.id, 'human', conversation.handoffReason ?? 'Respuesta manual desde el panel');
+        await deps.store.recordMessage(conversation.id, 'assistant', text);
+        return sendJson(res, 200, { ok: true, conversationId: conversation.id }, cors);
       }
 
       // Panel toggle to pause/resume bot for a conversation
       const modeMatch = url.pathname.match(/^\/api\/panel\/conversations\/([^/]+)\/mode$/);
       if (method === 'POST' && modeMatch) {
-        if (!verifyInternalSecret(req, deps.config.internalWebhookSecret)) {
-          return sendJson(res, 401, { error: 'unauthorized' });
+        if (!(await authorizePanel(req, deps.config.internalWebhookSecret, deps.store))) {
+          return sendJson(res, 401, { error: 'unauthorized' }, cors);
         }
         const conversationId = modeMatch[1]!;
         const rawBody = await readRawBody(req);
         const body = JSON.parse(rawBody.toString('utf8')) as { mode?: ConversationMode; reason?: string };
         if (body.mode !== 'bot' && body.mode !== 'human') {
-          return sendJson(res, 400, { error: 'invalid_mode' });
+          return sendJson(res, 400, { error: 'invalid_mode' }, cors);
         }
         await deps.store.setConversationMode(conversationId, body.mode, body.reason ?? null);
-        return sendJson(res, 200, { ok: true, conversationId, mode: body.mode });
+        return sendJson(res, 200, { ok: true, conversationId, mode: body.mode }, cors);
       }
 
-      sendJson(res, 404, { error: 'not_found' });
+      sendJson(res, 404, { error: 'not_found' }, cors);
     } catch (err) {
       log('[server] request error', {
         path: url.pathname,
         error: err instanceof Error ? err.message : 'unknown',
       });
       if (!res.headersSent) {
-        sendJson(res, 500, { error: 'internal_error' });
+        sendJson(res, 500, { error: 'internal_error' }, cors);
       }
     }
   });

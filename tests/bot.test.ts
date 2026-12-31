@@ -8,6 +8,8 @@ import { InMemoryBotStore } from '../src/services/supabase.js';
 import { GeminiSalesAgent } from '../src/services/gemini.js';
 import { BotRouter } from '../src/engine/router.js';
 import { sendOrderNotification } from '../src/services/notifications.js';
+import { createBotServer } from '../src/server.js';
+import { loadConfig } from '../src/config/env.js';
 import type { CatalogSnapshot, ChannelSender, OutgoingMessage } from '../src/domain/types.js';
 
 const SAMPLE_CATALOG: CatalogSnapshot = {
@@ -314,5 +316,44 @@ describe('Panel order status notifications (24h window)', () => {
     );
     assert.deepEqual(r2, { sent: true, mode: 'template' });
     assert.equal(sender.sentTemplates[0]?.name, 'order_status_update');
+  });
+});
+
+describe('Panel human reply endpoint (Bearer staff JWT)', () => {
+  it('sends reply from official WhatsApp number and switches conversation to human mode', async () => {
+    const store = new InMemoryBotStore(SAMPLE_CATALOG);
+    store.validStaffTokens.add('valid-staff-jwt');
+    const sender = new FakeWhatsAppSender();
+    const conv = await store.getOrCreateConversation('whatsapp', '5493511234567', 'Juampi');
+
+    const config = loadConfig({ PORT: '0', INTERNAL_WEBHOOK_SECRET: 'sec' });
+    const agent = new GeminiSalesAgent({ apiKey: '', model: 'gemini-2.5-flash', storeWebUrl: '' });
+    const router = new BotRouter({ store, agent, senders: { whatsapp: sender }, storeWebUrl: '' });
+    const server = createBotServer({ config, store, router, whatsappSender: sender });
+
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const unauth = await fetch(`http://127.0.0.1:${port}/api/panel/conversations/${conv.id}/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer bad-token' },
+        body: JSON.stringify({ text: 'Hola!' }),
+      });
+      assert.equal(unauth.status, 401);
+
+      const ok = await fetch(`http://127.0.0.1:${port}/api/panel/conversations/${conv.id}/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-staff-jwt' },
+        body: JSON.stringify({ text: 'Hola Juampi, te hablo desde el local!' }),
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(sender.sentMessages[0]?.to, '5493511234567');
+      assert.equal(sender.sentMessages[0]?.message.text, 'Hola Juampi, te hablo desde el local!');
+      assert.equal((await store.getConversationById(conv.id))?.mode, 'human');
+    } finally {
+      server.close();
+    }
   });
 });
